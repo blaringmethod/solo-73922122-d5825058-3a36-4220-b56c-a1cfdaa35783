@@ -37,3 +37,11 @@ curl -sS "$BASE/calibration" | j
 echo "== 更正后核算：设定范围放宽为 [101,213] =="
 curl -sS -X POST "$BASE/orders" -H 'Content-Type: application/json' \
   -d "{\"pieces\":[$PIECE]}" | j
+
+echo "== 取回更正前的旧单：仍是 26 个偏差对与 [107,207]（快照不随后续更正变化） =="
+curl -sS "$BASE/orders/1" | j
+
+echo "== 并发交错演示（需要两个服务进程共用同一个库时才有意义） =="
+echo "   一人 POST 试片 X（与现行两张兼容），另一人同时 PUT 更正试片 2 到与 X 不相容的窄区间："
+echo "   修复后恰好一笔成功、另一笔 409；随后 POST /orders 仍能找到共同偏差。"
+echo "   该场景已由 tests/test_concurrency.py 用两个独立 uvicorn 进程 + 同一 SQLite 库实测。"

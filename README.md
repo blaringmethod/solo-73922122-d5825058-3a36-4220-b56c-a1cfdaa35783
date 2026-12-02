@@ -56,6 +56,26 @@ s_upper =       M − S0 − max(cA·bA + cB·bB)
   更正试片，但**同单结果永远基于同一份已入账读数**；`GET /orders/{id}`
   取回的就是建单时的快照。
 
+### 并发写入：按“入账前最新读数”校验
+
+试片的写入校验不再使用进程内锁（`threading.RLock` 对多个服务进程毫无作用）。
+新增与更正统一走 SQLite 的 `BEGIN IMMEDIATE` 写事务：**在同一事务内读取全部
+现行试片 → 校验是否存在共同偏差 → 写入**，因此：
+
+- 两个请求（无论同一进程的线程，还是共用同一个 `reground.db` 的多个
+  uvicorn 进程）读到的都是对方尚未提交前的完整状态；SQLite 写锁把它们
+  串行化，后写者一定基于先写者已提交的读数校验。
+- 一人新增、另一人同时更正，若两笔单独可行但合起来不可行，则**恰好后
+  到的一笔 409 退回**，不会两笔都收；随后开单必然仍能找到共同偏差。
+- 校验失败不执行写语句，事务回滚，原记录保留。
+- 更正时若目标试片已被另一请求先行删除，返回 **404**（在写事务内确认存在性，
+  不存在也不写入）。
+- 写锁等待上限 30 秒（`busy_timeout`），数据库使用 WAL 模式：试片校验占用
+  写事务期间，核算员仍能读到最近一次已提交的完整快照并开单/存单；已存的单
+  永远按建单时的快照查询。
+- 库文件路径可用 `REGROUND_DB_PATH` 覆盖（测试用；Compose 仍挂载
+  `./data/reground.db`）。
+
 ## 启动
 
 ### Docker Compose（要求方式）
@@ -65,7 +85,10 @@ docker compose up --build
 # 浏览器打开 http://localhost:8000/docs （/ 自动跳转 /docs）
 ```
 
-SQLite 数据文件挂载在宿主机 `./data/reground.db`。
+SQLite 数据文件挂载在宿主机 `./data/reground.db`。若要以多个服务进程共用
+同一个库（例如去掉固定端口后 `docker compose up --scale regrind-api=2`，
+再经反向代理访问），各进程都指向同一个挂载文件，上述事务规则同样生效
+（`container_name` 已移除，以便可扩缩容）。
 
 ### 本地直接运行
 
@@ -101,6 +124,10 @@ python3 -m venv .venv
 8. 重新 `POST /orders` 核算同一片 → **设定范围放宽为 [101, 213]**
    （校准越确定，最坏情况余量越小，可用设定区间越宽）。
 9. `GET /orders/1` 验证旧单快照仍是更正前的 26 个偏差对与 `[107,207]`。
+10. 并发交错（两个服务进程共用同一个库时）：一人登记与现行兼容的试片 X，
+    另一人同时把试片 2 更正到与 X 不相容的窄区间 → 恰好一笔成功、另一笔
+    409；随后 `POST /orders` 仍能找到共同偏差。见
+    `tests/test_concurrency.py` 的多进程用例。
 
 补充演示：把片的 `min_final_thickness` 改成 500（总去料上限 1500 < 划痕
 1700）→ `PAUSE`；一单放三片可同时看到 `NEXT_CUT / ACCEPTABLE / PAUSE`。
@@ -109,8 +136,8 @@ python3 -m venv .venv
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/coupons` | 登记试片；使全体不可同时成立则 409 退回 |
-| PUT | `/coupons/{id}` | 更正试片；同上退回并保留原记录 |
+| POST | `/coupons` | 登记试片；按最新同批读数校验，使全体不可同时成立则 409 退回 |
+| PUT | `/coupons/{id}` | 更正试片；同上退回并保留原记录；目标已删除则 404 |
 | GET | `/coupons` | 列出现行试片 |
 | DELETE | `/coupons/{id}` | 删除试片 |
 | GET | `/calibration` | 当前可行偏差对数量与包围盒 |
@@ -124,10 +151,10 @@ python3 -m venv .venv
 
 ```
 app/domain.py    纯计算：偏差穷举、试片成立性、单片核算（无 IO，可独立测试）
-app/database.py  SQLite：coupons / orders / order_pieces，写入串行锁
+app/database.py  SQLite：coupons / orders / order_pieces；BEGIN IMMEDIATE 原子校验写入
 app/schemas.py   请求模型与整数校验
 app/main.py      路由与快照逻辑
-tests/           18 个 pytest 用例（含独立穷举对拍）
+tests/           22 个 pytest 用例（含独立穷举对拍与多进程并发交错）
 scripts/demo.sh  /docs 同源 curl 演示
 ```
 
@@ -135,7 +162,7 @@ scripts/demo.sh  /docs 同源 curl 演示
 
 ```
 $ .venv/bin/python -m pytest -q
-18 passed, 1 warning in 3.84s
+22 passed, 1 warning in 17.39s
 ```
 
 覆盖：
@@ -146,12 +173,23 @@ $ .venv/bin/python -m pytest -q
 - API：登记 409 退回且原记录保留、更正回滚、更正前后范围 [107,207]→[101,213]、
   一单三片共用校准、旧单快照不随后续更正变化、无试片用全偏差域、422 入参校验、
   /docs 重定向。
+- 并发交错（`tests/test_concurrency.py`）：两个独立 uvicorn 进程共用同一
+  SQLite 库，新增 X 与更正 2 同时发出，连续 8 轮都恰好一笔成功、另一笔
+  `409 REJECTED_INFEASIBLE`，最终库存在共同偏差且可立即开单；另一进程先删
+  试片时更正为 404；删除与更正并发时结果一致；试片校验阻塞期间 `/orders`
+  照常按旧快照开单并落库，旧单永远返回原快照。
+- 对照修复前版本：同样的 20 轮交错中 20/20 两笔都返回成功（PUT 200 +
+  POST 201），校准随即为 0 个可行偏差对（开单 409）；修复后 20/20 恰好一笔
+  成功、另一笔 409。
 - 另用真实 uvicorn 进程跑通 scripts/demo.sh 全部步骤，`/docs` 返回 200。
 
 ## 余项 / 未做
 
 - 本机环境无 Docker daemon，Dockerfile / compose 已写好但未在本机实际构建
   （镜像基于 `python:3.11-slim`，命令与本地验证一致）。
+- 并发演示用两个本地 uvicorn 进程 + 同一个库文件实测，未在容器编排下跑
+  `--scale`。
 - 未做鉴权、分页与多批次隔离（表中预留 `batch_id`，当前接口固定 `default` 批）。
-- 偏差穷举为 4 万级整数运算，单次校准毫秒级；若后续偏差域扩大需改线性规划/
-  增量维护。
+- 偏差穷举为 4 万级整数运算，单次校准毫秒级；持有写事务期间会短暂阻塞其他
+  写入（读不受影响，WAL 下读仍走最新已提交快照）。若后续偏差域扩大需改线性
+  规划/增量维护。

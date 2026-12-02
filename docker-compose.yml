@@ -1,9 +1,10 @@
 services:
   regrind-api:
     build: .
-    container_name: regrind-api
     ports:
       - "8000:8000"
+    environment:
+      - REGROUND_DB_PATH=/srv/data/reground.db
     volumes:
       - ./data:/srv/data
     restart: unless-stopped

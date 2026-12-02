@@ -46,12 +46,14 @@ def root() -> RedirectResponse:
 def add_coupon(payload: CouponIn):
     """登记一张试片。
 
+    校验基于“这笔入账前最新的同批读数”，并与写入同处一个写事务：
+    多个服务进程共享同一个 SQLite 库时，并发的新增/更正按顺序串行校验。
     若新增后现行试片无法同时成立（不存在任何偏差对满足全部闭区间），
-    退回并保留原记录。
+    退回（409）并保留原记录。
     """
-    existing = db.list_coupons()
-    proposed = existing + [payload.model_dump()]
-    if not feasible_biases(proposed):
+    try:
+        return db.insert_coupon_checked(payload.model_dump())
+    except db.Infeasible:
         raise HTTPException(
             status_code=409,
             detail={
@@ -60,19 +62,21 @@ def add_coupon(payload: CouponIn):
                 "rejected": payload.model_dump(),
             },
         )
-    return db.insert_coupon(payload.model_dump())
 
 
 @app.put("/coupons/{coupon_id}", tags=["试片"])
 def correct_coupon(coupon_id: int, payload: CouponIn):
-    """更正试片读数。更正后若现行试片无法同时成立，退回并保留原记录。"""
-    existing = db.list_coupons()
-    if not any(c["id"] == coupon_id for c in existing):
+    """更正试片读数。
+
+    同样在单个写事务内读取最新同批读数、校验并写入；更正后若现行试片
+    无法同时成立则退回（409）并保留原记录。若目标试片在本次更正前已被
+    另一请求删除，返回 404。
+    """
+    try:
+        return db.update_coupon_checked(coupon_id, payload.model_dump())
+    except db.NotFound:
         raise HTTPException(status_code=404, detail=f"试片 {coupon_id} 不存在")
-    proposed = [
-        payload.model_dump() if c["id"] == coupon_id else _public_coupon(c) for c in existing
-    ]
-    if not feasible_biases(proposed):
+    except db.Infeasible:
         raise HTTPException(
             status_code=409,
             detail={
@@ -81,7 +85,6 @@ def correct_coupon(coupon_id: int, payload: CouponIn):
                 "rejected": payload.model_dump(),
             },
         )
-    return db.update_coupon(coupon_id, payload.model_dump())
 
 
 @app.get("/coupons", tags=["试片"])
